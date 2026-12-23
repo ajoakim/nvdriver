@@ -112,9 +112,9 @@ struct Model {
     after_post: u32,
     after_cstatus: u32,
     after_amount15: u32,
-    /// Disable words DEVINIT leaves; FBPAs from `fused_from` up are fused off (not populated).
+    /// Disable words DEVINIT leaves; FBPAs in `fused_fbpas` are fused off (not populated).
     after_disable: (u32, u32),
-    fused_from: u32,
+    fused_fbpas: u32,
 }
 
 impl Model {
@@ -156,7 +156,7 @@ impl Model {
             after_cstatus: 0x209,
             after_amount15: 0x400,
             after_disable: (0, 0),
-            fused_from: 16,
+            fused_fbpas: 0,
         }
     }
 
@@ -201,7 +201,7 @@ impl Model {
         for fbp in 0..8 {
             self.regs.insert(LTC_MASK + 4 * fbp, 0);
         }
-        for fbpa in 0..self.fused_from {
+        for fbpa in (0..16u32).filter(|f| (self.fused_fbpas >> f) & 1 == 0) {
             let amount = if fbpa == 15 {
                 self.after_amount15
             } else {
@@ -663,45 +663,50 @@ fn allowlists_exclude_the_fbpa_broadcast_window() {
     assert!(!read_allowed(0x0090_0210));
 }
 
-/// The Tesla P100-PCIE-12GB (`15f7`): FBP 6, 7 and FBPA 12..15 fused off, 12 GiB in all.
-fn board_12gb() -> Model {
+/// The Tesla P100-PCIE-12GB (`15f7`) with two FBPs fused off (`fbp` mask) and their FBPAs: 12 GiB.
+fn board_12gb(fbp: u32, fbpa: u32) -> Model {
     let mut m = Model::cold();
     m.regs.insert(PCI_ID, P100_12GB_PCI_ID);
-    m.after_disable = (P100_12GB_FBP_DISABLE, P100_12GB_FBPA_DISABLE);
-    m.fused_from = 12;
-    m.after_amount15 = 0x400;
+    m.after_disable = (fbp, fbpa);
+    m.fused_fbpas = fbpa;
     m.after_cstatus = 0x189; // 24 << 29 = 12 GiB
     m
 }
 
 #[test]
 fn board_12gb_is_posted_and_its_fused_off_fbpas_are_not_read() {
-    let mut m = board_12gb();
-    let mut latch = FakeLatch::default();
-    let Ok(Outcome::Posted { cstatus, .. }) = run(&mut m, &mut latch) else {
-        panic!("12 GB board not posted");
-    };
-    assert_eq!(cstatus, 0x189);
-    assert_eq!(m.noted(note::FBPA_MIB), Some(0x3000));
-    for fbpa in 12..16u32 {
-        assert!(!m.reads.contains(&(FBPA_AMOUNT + 0x4000 * fbpa)));
+    // Both patterns seen on real cards: FBP 6, 7 off and FBP 0, 1 off.
+    for (fbp, fbpa) in [(0xc0, 0xf000), (0x03, 0x000f), (0x24, 0x0c30)] {
+        let mut m = board_12gb(fbp, fbpa);
+        // The amount register of FBPA 15 is the one the model varies; keep the sum exact.
+        m.after_amount15 = 0x400;
+        let mut latch = FakeLatch::default();
+        let Ok(Outcome::Posted { cstatus, .. }) = run(&mut m, &mut latch) else {
+            panic!("12 GB board {fbp:#x}/{fbpa:#x} not posted");
+        };
+        assert_eq!(cstatus, 0x189);
+        assert_eq!(m.noted(note::FBPA_MIB), Some(0x3000));
+        for off in (0..16u32).filter(|f| (fbpa >> f) & 1 != 0) {
+            assert!(!m.reads.contains(&(FBPA_AMOUNT + 0x4000 * off)));
+        }
     }
 }
 
 #[test]
 fn disable_words_must_match_the_board() {
-    // 12 GB pattern on the 16 GB ID, 16 GB pattern on the 12 GB ID, and half a pattern.
-    for (id, disable) in [
-        (P100_PCI_ID, (P100_12GB_FBP_DISABLE, P100_12GB_FBPA_DISABLE)),
-        (P100_12GB_PCI_ID, (0, 0)),
-        (P100_12GB_PCI_ID, (P100_12GB_FBP_DISABLE, 0)),
-        (P100_12GB_PCI_ID, (0, P100_12GB_FBPA_DISABLE)),
+    for (id, fbp, fbpa) in [
+        (P100_PCI_ID, 0xc0, 0xf000),        // 12 GB pattern on the 16 GB ID
+        (P100_12GB_PCI_ID, 0, 0),           // nothing disabled on the 12 GB ID
+        (P100_12GB_PCI_ID, 0xc0, 0),        // half a pattern
+        (P100_12GB_PCI_ID, 0, 0xf000),      // the other half
+        (P100_12GB_PCI_ID, 0xc0, 0x0f00),   // FBPAs of the wrong FBPs
+        (P100_12GB_PCI_ID, 0x40, 0x3000),   // only one FBP off
+        (P100_12GB_PCI_ID, 0x1c0, 0x3f000), // three FBPs off
     ] {
-        let mut m = board_12gb();
+        let mut m = board_12gb(fbp, fbpa);
         m.regs.insert(PCI_ID, id);
-        m.after_disable = disable;
         let mut latch = FakeLatch::default();
         let r = run(&mut m, &mut latch).unwrap_err();
-        assert_eq!(r.reason, why(reason::FBPA, 3), "{id:#x} {disable:x?}");
+        assert_eq!(r.reason, why(reason::FBPA, 3), "{id:#x} {fbp:#x} {fbpa:#x}");
     }
 }

@@ -106,10 +106,6 @@ pub const PCI_ID: u32 = 0x0008_8000;
 pub const P100_PCI_ID: u32 = 0x15f8_10de;
 /// The 12 GB PCIe board (`10de:15f7`) shares the GP100 die and the power-on state of the 16 GB board.
 pub const P100_12GB_PCI_ID: u32 = 0x15f7_10de;
-/// Fuse pattern observed on a Tesla P100-PCIE-12GB: FBP 6 and 7 off (`0x21d38`), FBPA 12..15 off
-/// (`0x21c14`). Those units are never read.
-const P100_12GB_FBP_DISABLE: u32 = 0xc0;
-const P100_12GB_FBPA_DISABLE: u32 = 0xf000;
 /// PCI config 0x50 (ROM shadow, bit 0) through the same mirror (`nvkm_pci_rom_shadow`).
 pub const ROM_SHADOW: u32 = 0x0008_8050;
 pub const POST: u32 = 0x0002_240c;
@@ -397,13 +393,22 @@ struct Sample {
     fbpa_error: u32,
 }
 
-/// FBP and FBPA disable words a board must show: only the 12 GB card (`15f7`) has any.
-fn disabled_for(pci_id: u32) -> (u32, u32) {
-    if pci_id == P100_12GB_PCI_ID {
-        (P100_12GB_FBP_DISABLE, P100_12GB_FBPA_DISABLE)
-    } else {
-        (0, 0)
+/// Whether the FBP (`0x21d38`) and FBPA (`0x21c14`) disable words fit the board. The 16 GB board
+/// (`15f8`) has nothing disabled. The 12 GB board (`15f7`) has two FBPs fused off, and with each
+/// of them its two FBPAs; which two FBPs differs between cards (seen: FBP 6, 7 with FBPA 12..15,
+/// and FBP 0, 1 with FBPA 0..3). The units that are off are never read.
+fn disable_words_ok(pci_id: u32, fbp_disable: u32, fbpa_disable: u32) -> bool {
+    if pci_id != P100_12GB_PCI_ID {
+        return fbp_disable == 0 && fbpa_disable == 0;
     }
+    let per_fbp = (1u32 << GP100_FBPAS_PER_FBP) - 1;
+    let mut expected = 0;
+    for fbp in 0..GP100_FBPS {
+        if (fbp_disable >> fbp) & 1 != 0 {
+            expected |= per_fbp << (fbp * GP100_FBPAS_PER_FBP);
+        }
+    }
+    fbp_disable >> GP100_FBPS == 0 && fbp_disable.count_ones() == 2 && fbpa_disable == expected
 }
 
 #[inline(never)]
@@ -436,7 +441,7 @@ fn sample<I: Io>(io: &mut I) -> Result<Sample, u32> {
     if out.fbpa[0] & 0x1f != GP100_FBPS
         || out.fbpa[2] & 0x1f != GP100_LTCS
         || out.fbpa[3] & 0x1f != GP100_FBPAS_PER_FBP
-        || (out.fbpa[1], out.fbpa[4]) != disabled_for(pci_id)
+        || !disable_words_ok(pci_id, out.fbpa[1], out.fbpa[4])
     {
         out.fbpa_error = 3;
         return Ok(out);
