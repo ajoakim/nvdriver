@@ -397,6 +397,15 @@ struct Sample {
     fbpa_error: u32,
 }
 
+/// FBP and FBPA disable words a board must show: only the 12 GB card (`15f7`) has any.
+fn disabled_for(pci_id: u32) -> (u32, u32) {
+    if pci_id == P100_12GB_PCI_ID {
+        (P100_12GB_FBP_DISABLE, P100_12GB_FBPA_DISABLE)
+    } else {
+        (0, 0)
+    }
+}
+
 #[inline(never)]
 fn sample<I: Io>(io: &mut I) -> Result<Sample, u32> {
     let mut out = Sample {
@@ -405,6 +414,7 @@ fn sample<I: Io>(io: &mut I) -> Result<Sample, u32> {
         fbpa: [0; FBPA_WORDS],
         fbpa_error: 0,
     };
+    let pci_id = read(io, PCI_ID)?;
     let head = [
         FBP_COUNT,
         FBP_DISABLE,
@@ -419,13 +429,14 @@ fn sample<I: Io>(io: &mut I) -> Result<Sample, u32> {
         out.fbpa_error = 1;
         return Ok(out);
     }
-    // PR 453 `validate_pair`: 8 FBPs, 2 LTCs per FBP, 2 FBPAs per FBP, nothing disabled.
-    // Only then are the per-partition registers read, so absent partitions are never read.
+    // PR 453 `validate_pair`: 8 FBPs, 2 LTCs per FBP, 2 FBPAs per FBP, and the disable words of
+    // the board (nothing disabled on the 16 GB card, FBP 6, 7 and FBPA 12..15 on the 12 GB card).
+    // Only then are the per-partition registers read: the FBPAs of a fused-off FBP are never
+    // read; the LTC masks of all eight FBPs are.
     if out.fbpa[0] & 0x1f != GP100_FBPS
         || out.fbpa[2] & 0x1f != GP100_LTCS
         || out.fbpa[3] & 0x1f != GP100_FBPAS_PER_FBP
-        || !((out.fbpa[1] == 0 && out.fbpa[4] == 0)
-            || (out.fbpa[1] == P100_12GB_FBP_DISABLE && out.fbpa[4] == P100_12GB_FBPA_DISABLE))
+        || (out.fbpa[1], out.fbpa[4]) != disabled_for(pci_id)
     {
         out.fbpa_error = 3;
         return Ok(out);
